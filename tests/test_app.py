@@ -37,6 +37,8 @@ class MovieMatchTests(unittest.TestCase):
         self.image = self.enterContext(patch("streamlit.image", wraps=st.image))
         self.app = AppTest.from_file(str(APP_PATH)).run()
         self.assertFalse(self.app.exception)
+        if not self._testMethodName.startswith("test_title"):
+            self.app.segmented_control[0].set_value("discover").run()
         self.get.assert_not_called()
 
     def search(self, response=None):
@@ -81,7 +83,7 @@ class MovieMatchTests(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], 10)
         self.assertEqual(len(self.app.subheader), 3)
         self.assertEqual(self.image.call_count, 3)
-        self.image.assert_called_with("https://image.tmdb.org/t/p/w500/poster.jpg", width=250)
+        self.image.assert_called_with("https://image.tmdb.org/t/p/w500/poster.jpg", width="stretch")
         self.assertEqual(json.loads(self.app.json[0].value), payload)
         text = " ".join(element.value for element in self.app.markdown)
         self.assertIn("⭐ 7.8 · 2022", text)
@@ -195,25 +197,32 @@ class MovieMatchTests(unittest.TestCase):
         self.assertEqual(params["primary_release_date.gte"], "2004-01-01")
         self.assertEqual(params["primary_release_date.lte"], date.today().isoformat())
 
-    def test_rounds_restart_and_demo_switch(self):
-        self.search(api_response({"results": [{"title": str(i)} for i in range(3)]}))
-        app = self.app
-        app.button(key="pick_1_1").click().run()
-        self.assertEqual(len(app.subheader), 2)
-        app.button(key="pick_2_2").click().run()
-        self.assertEqual(len(app.subheader), 1)
-        self.assertEqual(app.subheader[0].value, app.session_state.last_result[1][2]["title"])
-        app.button[-1].click().run()
-        self.assertEqual(len(app.subheader), 3)
-        app.toggle[0].set_value(True).run()
-        app.button(key="pick_1_0").click().run()
-        app.button(key="pick_2_0").click().run()
-        self.assertEqual(app.subheader[0].value, "Свет на крыше")
-        app.toggle[0].set_value(False).run()
-        self.assertEqual(len(app.subheader), 3)
+    def test_title_search(self):
+        self.get.return_value = api_response({"results": [{"title": str(i)} for i in range(8)]})
+        self.app.text_input[0].set_value("  Дюна  ")
+        self.app.text_input[1].set_value("2021")
+        self.app.button[0].click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(self.get.call_args.args[0], "https://api.themoviedb.org/3/search/movie")
+        self.assertEqual(self.get.call_args.kwargs["params"], {
+            "query":"Дюна", "primary_release_year":"2021", "include_adult":"false", "language":"ru-RU"})
+        self.assertEqual(len(self.app.subheader), 6)
+        self.app.button[1].click().run()
+        self.assertEqual(len(self.app.subheader), 8)
+        self.app.segmented_control[0].set_value("discover").run()
+        self.assertFalse(self.app.subheader)
+        self.app.segmented_control[0].set_value("title").run()
+        self.assertEqual(len(self.app.subheader), 8)
         self.get.assert_called_once()
 
-    def test_two_choices(self):
-        self.search(api_response({"results": [{"title": "A"}, {"title": "B"}]}))
-        self.app.button(key="pick_1_0").click().run()
-        self.assertEqual(len(self.app.subheader), 1)
+    def test_title_validation(self):
+        self.app.button[0].click().run()
+        self.assertIn("название", self.app.warning[0].value)
+        self.app.text_input[0].set_value("Dune")
+        self.app.text_input[1].set_value("abc")
+        self.app.button[0].click().run()
+        self.assertIn("год", self.app.warning[0].value)
+        self.get.assert_not_called()
+        self.app.text_input[1].set_value("")
+        self.search(api_response({"results":[]}))
+        self.assertNotIn("primary_release_year", self.get.call_args.kwargs["params"])

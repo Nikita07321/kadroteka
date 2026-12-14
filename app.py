@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 
 API_URL = "https://api.themoviedb.org/3/discover/movie"
+SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
 POSTER_BASE = "https://image.tmdb.org/t/p/w500"
 TIMEOUT = 10
 
@@ -45,16 +46,37 @@ def selected_genres(mood, company):
     return "10751|16" if company == FAMILY else MOODS[mood]
 
 
-def get_movies(mood, company, min_rating, year_from, year_to=None):
+def request_movies(url, params):
     load_dotenv(Path(__file__).with_name(".env"))
     token = os.getenv("TMDB_TOKEN", "").strip()
     if not token:
-        raise ValueError("Не найден TMDB_TOKEN в файле .env.")
+        raise ValueError("Не найден TMDB_TOKEN в .env или Streamlit Secrets.")
 
     headers = {
         "Authorization": f"Bearer {token}",
         "accept": "application/json",
     }
+    response = requests.get(url, headers=headers, params=params, timeout=TIMEOUT)
+    response.raise_for_status()
+    try:
+        data = response.json()
+    except ValueError:
+        raise ValueError("TMDB вернул ответ, который не удалось прочитать как JSON.") from None
+
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not all(isinstance(movie, dict) for movie in results):
+        raise ValueError("В ответе TMDB отсутствует корректный список results.")
+    return results, data
+
+
+def search_title(query, year):
+    params = {"query": query, "language": "ru-RU", "include_adult": "false"}
+    if year:
+        params["primary_release_year"] = year
+    return request_movies(SEARCH_URL, params)
+
+
+def get_movies(mood, company, min_rating, year_from, year_to=None):
     today = date.today()
     end_date = today if year_to is None else min(date(year_to, 12, 31), today)
     params = {
@@ -68,16 +90,7 @@ def get_movies(mood, company, min_rating, year_from, year_to=None):
         "primary_release_date.lte": end_date.isoformat(),
     }
 
-    response = requests.get(API_URL, headers=headers, params=params, timeout=TIMEOUT)
-    response.raise_for_status()
-    try:
-        data = response.json()
-    except ValueError:
-        raise ValueError("TMDB вернул ответ, который не удалось прочитать как JSON.") from None
-
-    results = data.get("results") if isinstance(data, dict) else None
-    if not isinstance(results, list) or not all(isinstance(movie, dict) for movie in results):
-        raise ValueError("В ответе TMDB отсутствует корректный список results.")
+    results, data = request_movies(API_URL, params)
     movies = random.sample(results, k=min(3, len(results)))
     return movies, data
 
@@ -110,19 +123,26 @@ def why_it_matches(movie, mood, company, min_rating, year_from, year_to):
 def render_movie(movie, filters):
     poster_path = movie.get("poster_path")
     if poster_path:
-        st.image(POSTER_BASE + poster_path, width=250)
+        st.image(POSTER_BASE + poster_path, width="stretch")
+    else:
+        st.html('<div class="blank">Постер недоступен</div>')
 
     st.subheader(movie.get("title") or "Без названия")
     rating = movie.get("vote_average")
     rating_text = f"{rating:.1f}" if rating is not None else "нет оценки"
     year = release_year(movie)
     st.write(f"⭐ {rating_text} · {year if year is not None else 'год неизвестен'}")
-    if filters is None:
-        st.write(movie["overview"])
-        return
     original_title = movie.get("original_title") or "не указано"
     st.caption(f"Оригинальное название — {original_title}")
-    st.write(movie.get("overview") or "Описание отсутствует.")
+    overview = movie.get("overview") or "Описание отсутствует."
+    if len(overview) > 160:
+        st.write(overview[:160].rsplit(" ", 1)[0] + "…")
+        with st.expander("Полное описание"):
+            st.write(overview)
+    else:
+        st.write(overview)
+    if filters is None:
+        return
 
     st.markdown("**Почему этот фильм подходит?**")
     st.write(why_it_matches(movie, *filters))
@@ -139,79 +159,50 @@ def randomize_filters():
     st.session_state.year_to = random.randint(recent_year, current_year)
 
 
-# Локальные примеры для знакомства с интерфейсом без ключа и сети.
-EXAMPLES = [
-    {"title": "Свет на крыше", "release_date": "2022-05-01", "vote_average": 7.6,
-     "overview": "Киномеханик открывает летний кинотеатр на крыше. Первый зритель приносит плёнку с неизвестным финалом."},
-    {"title": "Последний паром", "release_date": "2019-09-10", "vote_average": 8.1,
-     "overview": "Двое незнакомцев опаздывают на паром и пытаются обогнать его на старом мопеде."},
-    {"title": "Частота июня", "release_date": "2024-06-11", "vote_average": 7.9,
-     "overview": "Студентка настраивает приёмник и слышит завтрашний выпуск университетского радио."},
-]
-
-
-def reset_rounds():
-    st.session_state.picks = []
-
-
-def duel(movies, filters):
-    # В списке хранятся индексы победителей, а не копии фильмов.
-    picks = st.session_state.picks
-    count = len(movies)
-    left = picks[-1] if picks else 0
-    right = len(picks) + 1
-    finished = right >= count
-    if finished:
-        st.header("Фильм на вечер" if count > 1 else "Единственный вариант")
-    else:
-        st.header(f"Раунд {right} из {count - 1}   /   Кто проходит дальше?")
-        st.progress(right / (count - 1))
-
-    for col, index in zip(st.columns(1 if finished else 2), [left] if finished else [left, right]):
-        movie = movies[index]
-        with col, st.container(border=True):
-            st.caption(f"УЧАСТНИК   /   0{index + 1}")
-            if not finished:
-                st.button("Выбираю №" + str(index + 1), key=f"pick_{right}_{index}",
-                          on_click=picks.append, args=(index,), type="primary", width="stretch")
-            render_movie(movie, filters)
-
-    if picks:
-        st.button("Сыграть заново", on_click=reset_rounds)
-    if count == 3 and not picks:
-        with st.expander("В финале ждёт — " + (movies[2].get("title") or "Без названия")):
-            render_movie(movies[2], filters)
-
-
-def main():
-    st.set_page_config(page_title="Кинодуэль", page_icon="🎟️", layout="wide")
+def show_header():
     st.html("""
     <style>
-    .poster{background:#c5f653;color:#13151a;padding:clamp(18px,4vw,48px);
-      border-radius:18px;position:relative;overflow:hidden;margin-bottom:12px}
-    .poster strong{font:900 clamp(32px,7vw,98px)/1.2 Arial,sans-serif;
-      letter-spacing:-.06em;display:block;margin:10px 0}
-    .poster small{font:bold 12px monospace;letter-spacing:.1em}
-    .poster:after{content:'';position:absolute;right:5%;top:0;width:8%;height:100%;
-      border-left:3px dashed #14151a;background:repeating-linear-gradient(90deg,
-      transparent 0 6px,#14151a 6px 9px,transparent 9px 13px,#14151a 13px 15px)}
+    .stMainBlockContainer{max-width:1120px;padding-top:3.8rem}
+    .mast{position:relative;overflow:hidden;background:#163eb5;color:white;
+      border-radius:20px;padding:clamp(22px,4vw,48px);isolation:isolate}
+    .mast h1{color:white;font:900 clamp(34px,6vw,78px)/1 Arial,sans-serif;
+      letter-spacing:-.065em;margin:12px 0;padding:0}
+    .mast small{font:bold 12px monospace;letter-spacing:.13em}
+    .strip{position:absolute;right:-2%;top:10%;width:41%;height:80%;
+      transform:rotate(-13deg);background:#091947;padding:17px 9px;
+      display:flex;gap:8px;z-index:-1}
+    .strip:before,.strip:after{content:"";position:absolute;inset:5px 0 auto;height:6px;
+      background:repeating-linear-gradient(90deg,transparent 0 8px,#aecbff 8px 18px)}
+    .strip:after{top:auto;bottom:5px}
+    .strip i{flex:1;background:radial-gradient(circle at 65% 32%,#ffda80 0 14%,transparent 15%),
+      linear-gradient(150deg,transparent 58%,#132765 59%),
+      linear-gradient(35deg,#254fcc 44%,transparent 45%),#ff8760}
+    .strip i:nth-child(2){transform:scaleX(-1);filter:hue-rotate(35deg)}
+    .blank{background:#e8eefb;color:#355085;display:grid;place-items:center;aspect-ratio:2/3;border-radius:12px}
+    @media(max-width:720px){.strip{right:-19%;width:47%}.mast small{font-size:10px}}
     </style>
-    <div class="poster"><small>БИЛЕТ &nbsp; / &nbsp; ЗАЛ 01</small>
-    <strong>КИНОДУЭЛЬ</strong>Три фильма. Два раунда.<br>Один победитель.</div>
+    <div class="mast"><small>КАТАЛОГ ФИЛЬМОВ</small><h1>Кадротека</h1>
+    <div class="strip" aria-hidden="true"><i></i><i></i><i></i></div></div>
     """)
-    demo = st.toggle("Пробная игра без ключа")
-    if demo:
-        st.info("Три вымышленных фильма. Данные и оценки придуманы для примера.")
-        if "picks" not in st.session_state or not st.session_state.get("demo_active"):
-            reset_rounds()
-        st.session_state.demo_active = True
-        duel(EXAMPLES, None)
-        return
-    if st.session_state.pop("demo_active", False):
-        reset_rounds()
 
+
+def title_form():
+    with st.form("title_search", border=False):
+        name, date_field, submit = st.columns([5, 2, 2], vertical_alignment="bottom")
+        query = name.text_input("Название фильма", placeholder="Например, Интерстеллар").strip()
+        year = date_field.text_input("Год выхода", placeholder="Любой", max_chars=4).strip()
+        clicked = submit.form_submit_button("Найти", type="primary", width="stretch")
+    if clicked and not query:
+        st.warning("Введи название фильма.")
+        return None
+    if clicked and year and not (year.isascii() and year.isdigit() and len(year) == 4):
+        st.warning("Укажи год четырьмя цифрами или оставь поле пустым.")
+        return None
+    return (query, year) if clicked else None
+
+
+def selection_form():
     with st.container(border=True):
-        st.caption("01   /   ПОДБОР УЧАСТНИКОВ")
         a, b = st.columns(2)
         with a:
             mood = st.selectbox("Настроение", list(MOODS), key="mood")
@@ -229,45 +220,78 @@ def main():
         if invalid_range:
             st.error("Начальный год не может быть позже конечного.")
         first, second = st.columns(2)
-        search = first.button("Начать дуэль", type="primary", disabled=invalid_range, width="stretch")
+        search = first.button("Подобрать фильмы", type="primary", disabled=invalid_range, width="stretch")
         surprise = second.button("Случайные условия", on_click=randomize_filters, width="stretch")
 
-    if search or surprise:
-        reset_rounds()
-        st.session_state.pop("last_result", None)
-        try:
-            movies, raw_data = get_movies(*filters)
-        except requests.exceptions.HTTPError as error:
-            status = error.response.status_code
-            if status == 401:
-                st.error("Ошибка 401. Проверь TMDB_TOKEN.")
-            elif status == 429:
-                st.error("Ошибка 429. Слишком много запросов. Попробуй позже.")
-            else:
-                st.error(f"API вернул ошибку HTTP {status}.")
-        except requests.exceptions.Timeout:
-            st.error("TMDB не ответил вовремя. Попробуй ещё раз.")
-        except requests.exceptions.RequestException:
-            st.error("Не удалось подключиться к TMDB. Проверь интернет и попробуй ещё раз.")
-        except ValueError as error:
-            st.error(str(error))
-        else:
-            st.session_state.last_result = (filters, movies, raw_data)
+    return filters if search or surprise else None
 
-    if "last_result" in st.session_state:
-        applied_filters, movies, raw_data = st.session_state.last_result
-        if filters != applied_filters:
-            st.info("Показан предыдущий подбор. Нажми «Начать дуэль», чтобы применить фильтры.")
+
+def load_results(mode, criteria):
+    state = st.session_state
+    state.pop(mode, None)
+    state.limit = 6
+    try:
+        if mode == "title":
+            movies, raw_data = search_title(*criteria)
+        else:
+            movies, raw_data = get_movies(*criteria)
+    except requests.exceptions.HTTPError as error:
+        status = error.response.status_code
+        if status == 401:
+            st.error("Ошибка 401. Проверь TMDB_TOKEN.")
+        elif status == 429:
+            st.error("Ошибка 429. Слишком много запросов. Попробуй позже.")
+        else:
+            st.error(f"API вернул ошибку HTTP {status}.")
+    except requests.exceptions.Timeout:
+        st.error("TMDB не ответил вовремя. Попробуй ещё раз.")
+    except requests.exceptions.RequestException:
+        st.error("Не удалось подключиться к TMDB. Проверь интернет и попробуй ещё раз.")
+    except ValueError as error:
+        st.error(str(error))
+    else:
+        state[mode] = (criteria, movies, raw_data)
+
+
+def more():
+    st.session_state.limit += 6
+
+
+def main():
+    st.set_page_config(page_title="Кадротека · Поиск фильмов", page_icon="🎞️", layout="wide")
+    show_header()
+    mode = st.segmented_control("Режим поиска", ["title", "discover"],
+        format_func={"title": "По названию", "discover": "По настроению"}.get,
+        default="title", required=True, label_visibility="collapsed")
+    criteria = title_form() if mode == "title" else selection_form()
+    if criteria:
+        with st.spinner("Ищем фильмы…"):
+            load_results(mode, criteria)
+
+    if mode in st.session_state:
+        applied, movies, raw = st.session_state[mode]
+        filters = None if mode == "title" else applied
+        if filters:
+            st.header("Подборка на вечер")
+            current = tuple(st.session_state[k] for k in ("mood","company","min_rating","year_from","year_to"))
+            if current != filters:
+                st.info("Показан предыдущий подбор. Нажми «Подобрать фильмы», чтобы применить фильтры.")
+        else:
+            query, year = applied
+            st.text(f"Результаты для «{query}»" + (f" · {year}" if year else ""))
         if not movies:
-            st.warning("Ничего не найдено. Попробуй снизить рейтинг или изменить фильтры.")
-        else:
-            if len(movies) < 3:
-                st.info(f"TMDB вернул меньше трёх фильмов ({len(movies)}). Попробуй расширить фильтры.")
-            duel(movies, applied_filters)
-
-        with st.expander("🔍 Посмотреть сырой ответ API"):
-            st.json(raw_data)
-
+            st.warning("Ничего не найдено. Проверь название или попробуй другие фильтры.")
+        visible = movies[:st.session_state.limit]
+        for offset in range(0, len(visible), 3):
+            for col, movie in zip(st.columns(3), visible[offset:offset+3]):
+                with col, st.container(border=True):
+                    render_movie(movie, filters)
+        if len(visible) < len(movies):
+            st.button("Показать ещё", on_click=more, width="stretch")
+        with st.expander("Исходный ответ TMDB · JSON"):
+            st.json(raw)
+    elif mode == "title" and not criteria:
+        st.caption("Ищи на русском или на языке оригинала. Год поможет отличить ремейк от первой версии.")
     st.divider()
     st.caption("This product uses the TMDB API but is not endorsed or certified by TMDB.")
 
